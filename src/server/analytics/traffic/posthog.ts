@@ -3,6 +3,7 @@ import { normalizeCountry, normalizeLandingPage, TrafficAggregator, type Channel
 
 export const POSTHOG_CONFIG_KEYS = ["host", "projectId", "hostname", "timeZone", "currency", "conversionEvents", "revenueEvent", "revenueProperty"] as const;
 export type PostHogConfig = Record<(typeof POSTHOG_CONFIG_KEYS)[number], string>;
+export const POSTHOG_REPORT_VERSION = 2;
 
 export function posthogConfig(values: Record<string, unknown>): PostHogConfig {
   const c = Object.fromEntries(POSTHOG_CONFIG_KEYS.map((k) => [k, String(values[k] ?? "").trim()])) as PostHogConfig;
@@ -38,6 +39,9 @@ export function posthogTrafficQuery(c: PostHogConfig): string {
   const scanEnd = `addDays(${end}, 1)`;
   const conversions = c.conversionEvents ? `countIf(event IN (${c.conversionEvents.split(",").map(q).join(", ")}))` : "0";
   const revenue = c.revenueEvent ? `sumIf(toFloatOrZero(toString(properties[${q(c.revenueProperty)}])), event = ${q(c.revenueEvent)})` : "0";
+  // SDK session-entry attribution survives save_referrer/save_campaign_params=false.
+  // Select source and domain together: a null source on a direct visit must not inherit
+  // an older campaign. Native session attribution also supports non-browser clients.
   return `SELECT date, page, country, source, referrer, channel,
     count() AS sessions, countIf(bounce = 0) AS engagedSessions,
     countIf(session_conversions > 0) AS convertedSessions, sum(session_conversions) AS conversions,
@@ -48,8 +52,13 @@ export function posthogTrafficQuery(c: PostHogConfig): string {
       toString(toDate(toTimeZone(any(session.$start_timestamp), ${q(c.timeZone)}))) AS date,
       any(session.$entry_pathname) AS page,
       argMinIf(properties.$geoip_country_code, timestamp, event = '$pageview') AS country,
-      any(session.$entry_utm_source) AS source,
-      any(session.$entry_referring_domain) AS referrer,
+      argMin(tuple(
+        if(notEmpty(toString(properties.$session_entry_referring_domain)),
+          properties.$session_entry_utm_source, session.$entry_utm_source),
+        coalesce(nullIf(toString(properties.$session_entry_referring_domain), ''), session.$entry_referring_domain)
+      ), timestamp) AS attribution,
+      tupleElement(attribution, 1) AS source,
+      tupleElement(attribution, 2) AS referrer,
       any(session.$channel_type) AS channel,
       any(session.$is_bounce) AS bounce,
       any(session.$session_duration) AS duration,

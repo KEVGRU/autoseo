@@ -1,5 +1,5 @@
 import "server-only";
-import { and, eq, gte, lte } from "drizzle-orm";
+import { and, eq, gte, lte, sql } from "drizzle-orm";
 import { db } from "@/server/db/client";
 import { channelDaily, trafficDaily, trafficRows, type TrafficProvider } from "@/server/db/schema";
 import type { JobContext } from "@/server/jobs/types";
@@ -22,8 +22,8 @@ import {
   type PiwikColumn,
   type PiwikCredentials,
 } from "@/server/integrations/piwik";
-import { getPostHogCredentials, fetchPostHogTraffic, PostHogError, type PostHogCredentials } from "@/server/integrations/posthog";
-import { normalizePosthogRows } from "./posthog";
+import { getPostHogCredentials, ensurePostHogEndpoint, fetchPostHogTraffic, PostHogError, type PostHogCredentials } from "@/server/integrations/posthog";
+import { normalizePosthogRows, POSTHOG_REPORT_VERSION } from "./posthog";
 import { IntegrationHttpError } from "@/server/integrations/http";
 import { aiReferrerDomains, classifyAiSource, GA4_AI_SOURCE_REGEX, PIWIK_AI_SOURCE_REGEX } from "../ai-platforms";
 import {
@@ -72,6 +72,8 @@ async function replaceRange(
   organic: OrganicDays = null,
 ) {
   await db.transaction(async (tx) => {
+    await tx.execute(sql`SET LOCAL lock_timeout = '5s'`);
+    await tx.execute(sql`SET LOCAL statement_timeout = '30s'`);
     // Serializes concurrent syncs and aborts when the property/site changed or was disconnected meanwhile.
     await lockSyncTarget(tx, projectId, provider, target);
     await tx
@@ -472,6 +474,10 @@ async function syncPiwik(projectId: string, target: string, creds: PiwikCredenti
 }
 
 async function syncPostHog(projectId: string, target: string, creds: PostHogCredentials, range: SyncRange, ctx?: JobContext) {
+  // Report preparation belongs to the durable worker, never application startup.
+  if (ctx && await ctx.isCancelled()) throw new SyncCancelledError();
+  await ctx?.progress({ provider: "posthog", step: "prepare_report" });
+  await ensurePostHogEndpoint(creds);
   let rows = 0;
   let aiSessions = 0;
   const windows = dateWindows(range.from, range.to, 7);
@@ -523,7 +529,8 @@ export async function syncTraffic(payload: TrafficSyncPayload, ctx?: JobContext)
     // First sync since the organic benchmark shipped: re-import the whole window once so organic
     // search totals and AI page views cover the same history as the AI rows.
     const backfillOrganic = cfg.organicChannel === undefined && typeof cfg.syncedThrough === "string";
-    const range = resolveRange({ full: payload.full || backfillOrganic, syncedThrough: cfg.syncedThrough, today });
+    const repairPostHog = provider === "posthog" && cfg.posthogReportVersion !== POSTHOG_REPORT_VERSION;
+    const range = resolveRange({ full: payload.full || backfillOrganic || repairPostHog, syncedThrough: cfg.syncedThrough, today });
     if (!range) return { skipped: "up_to_date" };
     let result: { rows: number; aiSessions: number; organic: OrganicState };
     if (provider === "google_analytics") {
@@ -551,6 +558,7 @@ export async function syncTraffic(payload: TrafficSyncPayload, ctx?: JobContext)
           lastSyncDays: daysBetween(range.from, range.to) + 1,
           organicChannel: result.organic.status,
           organicNote: result.organic.note,
+          ...(provider === "posthog" ? { posthogReportVersion: POSTHOG_REPORT_VERSION } : {}),
         },
       },
       target,

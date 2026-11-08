@@ -21,7 +21,7 @@ Optional conversion event names are comma-separated exact matches. For revenue, 
 ## Measurements and limits
 
 - Uses PostHog's native session start, landing page, pageview count, duration and bounce flag; sessions without pageviews are excluded.
-- AI sources use AutoSEO's shared referrer/UTM classifier. The organic benchmark uses PostHog's native `Organic Search` channel.
+- AI sources use the SDK's session-entry referrer/UTM properties when present, including when ordinary referrer/campaign saving is disabled. Clients without SDK session-entry properties use native session attribution. Source and domain are selected together from the earliest event; a direct visit with no UTM source does not inherit an older campaign. AutoSEO's shared classifier maps these values to AI platforms. The organic benchmark uses PostHog's native `Organic Search` channel.
 - Country comes from the session's first pageview. Visitors use PostHog's resolved person identity, unique within each reporting group; a visitor can appear in several groups.
 - Conversion and revenue events are attributed to their session's landing page and start date. Events are scanned through one day after a reporting window for sessions crossing midnight. Events arriving later require another sync.
 - Reports contain only date × landing page × country × source × channel aggregates. They do not return individual events, session IDs or person IDs.
@@ -30,3 +30,11 @@ Optional conversion event names are comma-separated exact matches. For revenue, 
 - Endpoint support must be available in the connected PostHog installation. PostHog's [Endpoints documentation](https://posthog.com/docs/endpoints) describes availability and operation.
 
 The free-form `/query` API and event export API are not used for scheduled synchronization. See [Endpoints vs Query API](https://posthog.com/docs/endpoints/endpoints-vs-query-api) for the supported reporting approach.
+
+## Attribution report upgrades
+
+Report format 2 repairs missing AI referrals for SDK configurations that retain session-entry attribution but disable ordinary referral saving. The next durable traffic-sync job prepares the current hashed reporting endpoint, then re-imports the retained 486-day window in seven-day batches. Application startup and deployment do not prepare reports or wait for the repair.
+
+Each batch replaces its stored range under the existing target guard and advisory lock, with bounded lock and statement timeouts. Progress is visible on the sync job. A failed or cancelled job leaves the completion marker unset and can safely retry completed batches. Only a fully completed import records `posthogReportVersion: 2`; subsequent syncs return to incremental windows. Existing reporting keys must have setup permissions when a new endpoint needs creating, or an administrator must prepare it before a read-only key is used.
+
+Native channel classification is separate from AI source classification. A PostHog project whose native channel is `Unknown` can have recoverable AI referrals without an available native organic-search benchmark.

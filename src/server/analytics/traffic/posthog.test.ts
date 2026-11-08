@@ -21,6 +21,26 @@ describe("PostHog direct reporting", () => {
     expect(query).toContain("session.$channel_type");
     expect(query).toContain("session.$session_duration");
   });
+  it("reads SDK session-entry attribution even when ordinary referral saving is disabled", () => {
+    const query = posthogTrafficQuery(config());
+    expect(query).toContain("properties.$session_entry_utm_source");
+    expect(query).toContain("properties.$session_entry_referring_domain");
+    expect(query).toContain("argMin(tuple(");
+    expect(query).toContain("tupleElement(attribution, 1) AS source");
+    expect(query).toContain("tupleElement(attribution, 2) AS referrer");
+    // Both standard native sessions and SDK session-entry events remain supported.
+    expect(query).toContain("properties.$session_entry_utm_source, session.$entry_utm_source");
+  });
+  it("imports the recovered Lexfind ChatGPT sessions without changing all-traffic totals", () => {
+    const recovered = row({ date: "2026-11-03", source: "chatgpt.com", referrer: "$direct", channel: "Unknown", sessions: 2 });
+    const other = row({ date: "2026-11-03", source: null, referrer: "$direct", channel: "Unknown", sessions: 103 });
+    const before = normalizePosthogRows([{ ...recovered, source: null, referrer: null }, other], "2026-11-01", "2026-11-07");
+    const after = normalizePosthogRows([recovered, other], "2026-11-01", "2026-11-07");
+    expect(before.rows).toEqual([]);
+    expect(after.rows).toEqual([expect.objectContaining({ platform: "chatgpt", sessions: 2 })]);
+    expect(after.totals).toEqual(before.totals);
+    expect(after.totals[0]?.sessions).toBe(105);
+  });
   it("classifies AI, sums all traffic and uses the native organic channel", () => {
     const result = normalizePosthogRows([row(), row({ source: "", referrer: "www.google.com", sessions: 5, channel: "Organic Search" }), row({ source: "", referrer: "www.google.com", channel: "Paid Search", sessions: 7 })], "2026-09-30", "2026-09-30");
     expect(result.rows).toHaveLength(1);
