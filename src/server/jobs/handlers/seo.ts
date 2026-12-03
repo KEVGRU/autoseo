@@ -24,7 +24,7 @@ defineJob<{ projectId: string; userId?: string | null }>({
   },
 });
 
-/** Rank check run: prepare → live batches | task_post → finalize. Slices itself (≤4 min per invocation). Billed → no retries. */
+/** Rank check run: prepare → live batches | task_post → finalize. Slices itself (starts no new batch after 4 min; an in-flight live check can run up to 280s). Billed → no retries. */
 defineJob<{ runId: string }>({
   type: RANK_CHECK_JOB,
   retryable: false,
