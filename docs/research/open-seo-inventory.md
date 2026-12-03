@@ -1942,7 +1942,7 @@ Agent skill `local-seo` (`.agents/skills/local-seo/SKILL.md`): workflow find bus
 | Feature | Exact path | Payload fields sent | Response fields used |
 |---|---|---|---|
 | Rank check (manual, live; also queued fallback) | `POST /v3/serp/google/organic/live/advanced` | `keyword`, `location_code` or `location_name`, `language_code`, `device`, `os` (windows/android), `depth` (10–100), `resolve_goto_urls: true` | `items[].type, domain, rank_group, rank_absolute, url`. "No Search Results" is treated as empty. |
-| Rank check (scheduled) post | `POST /v3/serp/google/organic/task_post` | array ≤100 of above + `tag:"<kwId>:<device>"` | `tasks[].id, status_code (20100), cost, data.tag` |
+| Rank check (scheduled) post | `POST /v3/serp/google/organic/task_post` | Array of up to 100 tasks with `keyword`, `location_code` or `location_name`, `language_code`, `device`, `os` (windows/android), `depth` (10–100), and `tag:"<kwId>:<device>"`. The default priority resolves goto URLs. | `tasks[].id, status_code (20100), cost, data.tag` |
 | Rank check collect | `GET /v3/serp/google/organic/task_get/advanced/{id}` | — (free, unmetered) | same items as live |
 | SERP location registry | `GET /v3/serp/google/locations/{iso2}` | — (free) | `location_code, location_name, location_type` |
 | Location name validation | `POST https://sandbox.dataforseo.com/v3/serp/google/organic/live/advanced` | `{keyword:"pizza", location_name, language_code, depth:10}` (free) | `tasks[0].status_code, status_message` |
