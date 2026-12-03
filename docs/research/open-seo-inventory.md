@@ -539,7 +539,7 @@ serpAnalysisSchema = z.object({
 | Location-name validation (tracker save) | `POST https://sandbox.dataforseo.com/v3/serp/google/organic/live/advanced` (free sandbox) | `[{keyword: "pizza", location_name, language_code, depth: 10}]` | `tasks[0].{status_code, status_message}` |
 | Account usage (maintainer script only) | `GET /v3/appendix/user_data` (free) | — | `result[0].money.{total, balance, statistics.day, statistics.minute}` |
 
-Endpoints defined in the same client but belonging to other areas (documented by their sections): `/v3/dataforseo_labs/google/{domain_rank_overview, ranked_keywords, relevant_pages, serp_competitors}/live` (domain overview / MCP `find_serp_competitors` with `item_types` default `["organic","local_pack"]`, limit 50), `/v3/serp/google/organic/task_post` + `/v3/serp/google/organic/task_get/advanced/{id}` + live `rankCheck` with `stop_crawl_on_match` (rank tracking), `/v3/serp/google/maps/live/advanced`, `/v3/serp/google/local_finder/live/advanced` and `business_data/*` (local SEO), `backlinks/*`, `ai_optimization/*`, Lighthouse (`on_page`).
+Endpoints defined in the same client but belonging to other areas (documented by their sections): `/v3/dataforseo_labs/google/{domain_rank_overview, ranked_keywords, relevant_pages, serp_competitors}/live` (domain overview / MCP `find_serp_competitors` with `item_types` default `["organic","local_pack"]`, limit 50), `/v3/serp/google/organic/task_post` + `/v3/serp/google/organic/task_get/advanced/{id}` + live `rankCheck` (rank tracking), `/v3/serp/google/maps/live/advanced`, `/v3/serp/google/local_finder/live/advanced` and `business_data/*` (local SEO), `backlinks/*`, `ai_optimization/*`, Lighthouse (`on_page`).
 
 ---
 
@@ -1180,15 +1180,14 @@ Steps (each via `pgStep` = step.do with pg client scope; single attempt, 2 min t
 
 Live: `POST /v3/serp/google/organic/live/advanced` payload per task:
 ```json
-[{ "keyword": "...", "location_code": 2840 | "location_name": "City,Region,Country",
-   "language_code": "en", "device": "desktop|mobile", "os": "windows|android",
-   "depth": 10..100,
-   "stop_crawl_on_match": [{ "match_value": "<domain>", "match_type": "with_subdomains" }],
-   "find_targets_in": ["organic"] }]
+[{ "keyword": "...", "location_code": 2840, "language_code": "en",
+   "device": "desktop", "os": "windows", "depth": 20, "resolve_goto_urls": true }]
 ```
-Queued: `POST /v3/serp/google/organic/task_post` (array of ≤100 tasks, same fields + `tag: "<keywordId>:<device>"` to map back); accepted entries have status `20100`; cost summed over all entries. Collect: `GET /v3/serp/google/organic/task_get/advanced/{taskId}` (free; in-progress → pending; "No Search Results" 40501 → completed with empty result).
+Both request types use `location_name` when a named location is configured and send `os: "android"` for mobile. The requested depth (clamped to 10–100) controls crawl cost. Google Organic has retired its crawl-on-match fields.
 
-Match (`buildRankCheckResult`): first item with `type === "organic"` whose `domain` (lowercased) `=== target` or `endsWith("." + target)` (subdomains count). `position = rank_group ?? rank_absolute` (organic-only rank, not absolute). `url = item.url`. `serpFeatures = unique item.type values across all items`. 40501 treated as empty (position null). Depth clamped 10–100.
+Queued: `POST /v3/serp/google/organic/task_post` accepts up to 100 tasks with the shared SERP fields and a `tag` of `"<keywordId>:<device>"` to map results back. The default queue priority resolves goto URLs automatically. Accepted entries have status `20100`, and their costs are summed across the response. Collect: `GET /v3/serp/google/organic/task_get/advanced/{taskId}` (free; in-progress → pending; "No Search Results" 40501 → completed with empty result).
+
+Match (`buildRankCheckResult`): first item with `type === "organic"` whose `domain` (lowercased) `=== target` or `endsWith("." + target)` (subdomains count). `position = rank_group ?? rank_absolute` (organic-only rank when available). `url = item.url`. `serpFeatures = unique item.type values across all items`. A response with "No Search Results" is treated as empty (position null).
 
 #### Scheduling
 
@@ -1942,7 +1941,7 @@ Agent skill `local-seo` (`.agents/skills/local-seo/SKILL.md`): workflow find bus
 
 | Feature | Exact path | Payload fields sent | Response fields used |
 |---|---|---|---|
-| Rank check (manual, live; also queued fallback) | `POST /v3/serp/google/organic/live/advanced` | `keyword, location_code` **or** `location_name, language_code, device, os (windows/android), depth (10–100), stop_crawl_on_match:[{match_value:domain, match_type:"with_subdomains"}], find_targets_in:["organic"]` | `items[].type, domain, rank_group, rank_absolute, url`; status 40501 = empty |
+| Rank check (manual, live; also queued fallback) | `POST /v3/serp/google/organic/live/advanced` | `keyword`, `location_code` or `location_name`, `language_code`, `device`, `os` (windows/android), `depth` (10–100), `resolve_goto_urls: true` | `items[].type, domain, rank_group, rank_absolute, url`. "No Search Results" is treated as empty. |
 | Rank check (scheduled) post | `POST /v3/serp/google/organic/task_post` | array ≤100 of above + `tag:"<kwId>:<device>"` | `tasks[].id, status_code (20100), cost, data.tag` |
 | Rank check collect | `GET /v3/serp/google/organic/task_get/advanced/{id}` | — (free, unmetered) | same items as live |
 | SERP location registry | `GET /v3/serp/google/locations/{iso2}` | — (free) | `location_code, location_name, location_type` |
@@ -3428,7 +3427,7 @@ Tests: `web/tests/free-tool-protection.test.ts` (mocked siteverify, real local D
 - **v0.0.18** — Self-hosted GSC via own OAuth client; GSC MCP tools (performance, URL inspection); DataForSEO 5xx quick retries + "temporarily unavailable" message ⚑.
 - **v0.0.19** — **Multi-project** per organization + switcher; rank tracking trends, keyword position history, overview stats; **Share of Voice** in AI Visibility; optional **Ahrefs Domain Rating** enrichment for backlinks/referring domains ⚑ (`src/serverFunctions/ahrefs.ts`, `useAhrefsDomainRatings`); backlinks server-side pagination/sorting/filters, one-per-domain view.
 - **v0.0.20** — 48 extra countries via **Google Ads data** (no KD/intent there, UI notes it) ⚑ (keyword data source routing, spec 0004); opt-in **clickstream-refined volumes** (`includeClickstreamData`) ⚑; MCP parameter descriptions; MCP server identity (name/icon).
-- **v0.0.21** — Rank tracking ~3x cheaper: scheduled checks via DataForSEO **task queue** (task_post/task_get) and SERP crawling stops once domain found ⚑.
+- **v0.0.21** — Scheduled rank checks moved to the DataForSEO **task queue** (task_post/task_get), costing about a third as much as live checks ⚑. This release also used the crawl-on-match feature that DataForSEO later retired for Google Organic.
 - **v0.0.22** — `get_backlinks_profile` MCP tool (paginated per-link rows); **monthly** rank tracking schedule (end of month) ⚑; explicit rank-tracking language selection (languages supported for the country); tracked domain list search + device/country filters; searchable country combobox.
 - **v0.0.23** — "Update keyword stats" on Saved Keywords (refresh volume, CPC, competition, difficulty, intent) ⚑; MCP text responses include full result sets (list of tools: research_keywords, get_keyword_metrics, get_ranked_keywords, get_serp_results, search_local_businesses, get_local_serp_results, get_google_business_questions, find_serp_competitors, get_backlinks_profile, get_backlinks_overview, get_domain_keyword_suggestions, get_rank_tracker, get_search_console_performance).
 - **v0.0.24** — **GSC Insights in-app** (Search Performance page, striking distance); **(Beta) in-app agent "SAM"** (requires `OPENROUTER_API_KEY`); app layout redesign; clear message for bad DataForSEO key.

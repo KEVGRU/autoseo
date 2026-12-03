@@ -281,7 +281,7 @@ describe("keyword research payloads + mappers", () => {
 });
 
 describe("SERP + rank checks", () => {
-  it("builds analysis + rank check payloads (stop_crawl_on_match, os per device, clamped depth)", () => {
+  it("builds a desktop analysis payload with clamped depth", () => {
     expect(buildSerpAnalysisTask({ keyword: "k", locationCode: 2840, languageCode: "en", depth: 5 })).toEqual({
       keyword: "k",
       location_code: 2840,
@@ -290,18 +290,23 @@ describe("SERP + rank checks", () => {
       os: "windows",
       depth: 10,
     });
+  });
+
+  it("builds a live Google rank check with URL resolution and omits retired crawl fields", () => {
     expect(
-      buildRankCheckTask({ keyword: "k", locationCode: 2840, languageCode: "en", locationName: "Enid,Oklahoma,United States", device: "mobile", targetDomain: "example.com", depth: 40 }),
-    ).toEqual({
+      buildRankCheckTask({ keyword: "k", locationCode: 2840, languageCode: "en", locationName: "Enid,Oklahoma,United States", device: "mobile", depth: 5 }),
+    ).toStrictEqual({
       keyword: "k",
       location_name: "Enid,Oklahoma,United States",
       language_code: "en",
       device: "mobile",
       os: "android",
-      depth: 40,
-      stop_crawl_on_match: [{ match_value: "example.com", match_type: "with_subdomains" }],
-      find_targets_in: ["organic"],
+      depth: 10,
+      resolve_goto_urls: true,
     });
+  });
+
+  it("builds queued Google rank checks with device tags and omits retired crawl fields", () => {
     const body = buildRankCheckTaskPostBody({
       tasks: [
         { keyword: "alpha", keywordId: "kw-1", device: "desktop" },
@@ -309,12 +314,13 @@ describe("SERP + rank checks", () => {
       ],
       locationCode: 2840,
       languageCode: "en",
-      depth: 20,
-      targetDomain: "example.com",
+      depth: 120,
     });
-    expect(body.map((t) => t.tag)).toEqual(["kw-1:desktop", "kw-1:mobile"]);
-    expect(body[0]).toMatchObject({ location_code: 2840, os: "windows" });
-    expect(() => buildRankCheckTaskPostBody({ tasks: [], locationCode: 1, languageCode: "en", depth: 10, targetDomain: "x.com" })).toThrow();
+    expect(body).toStrictEqual([
+      { keyword: "alpha", location_code: 2840, language_code: "en", device: "desktop", os: "windows", depth: 100, tag: "kw-1:desktop" },
+      { keyword: "alpha", location_code: 2840, language_code: "en", device: "mobile", os: "android", depth: 100, tag: "kw-1:mobile" },
+    ]);
+    expect(() => buildRankCheckTaskPostBody({ tasks: [], locationCode: 1, languageCode: "en", depth: 10 })).toThrow();
   });
 
   it("matches the first organic result of the domain or a subdomain, using rank_group", () => {
