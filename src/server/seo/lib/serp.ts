@@ -100,22 +100,14 @@ export type RankCheckResult = {
 };
 
 type RankLocation = { locationCode: number; languageCode: string; locationName?: string | null };
-
-/** Stop crawling once the target is found (only pages crawled are billed). */
-function stopCrawlOnTarget(domain: string) {
-  return {
-    stop_crawl_on_match: [{ match_value: domain, match_type: "with_subdomains" }],
-    find_targets_in: ["organic"],
-  };
-}
+type RankCheckTaskInput = RankLocation & { keyword: string; device: Device; depth: number };
 
 function locationParams(loc: RankLocation) {
   return loc.locationName ? { location_name: loc.locationName } : { location_code: loc.locationCode };
 }
 
-export function buildRankCheckTask(
-  input: RankLocation & { keyword: string; device: Device; targetDomain: string; depth: number },
-): Record<string, unknown> {
+/** Depth controls crawl cost. The target domain is matched against the returned organic results. */
+function buildRankCheckTaskFields(input: RankCheckTaskInput) {
   return {
     keyword: input.keyword,
     ...locationParams(input),
@@ -123,7 +115,14 @@ export function buildRankCheckTask(
     device: input.device,
     os: input.device === "desktop" ? "windows" : "android",
     depth: clampSerpDepth(input.depth),
-    ...stopCrawlOnTarget(input.targetDomain),
+  };
+}
+
+export function buildRankCheckTask(input: RankCheckTaskInput): Record<string, unknown> {
+  return {
+    ...buildRankCheckTaskFields(input),
+    // Live tasks need to opt in to resolution for domain matching.
+    resolve_goto_urls: true,
   };
 }
 
@@ -131,15 +130,15 @@ export function rankTaskTag(keywordId: string, device: Device) {
   return `${keywordId}:${device}`;
 }
 
-/** task_post payload (≤100 tasks) — same fields + `tag` "<keywordId>:<device>" to map results back. */
+/** task_post payload (≤100 tasks). The default priority resolves goto URLs and `tag` maps results back. */
 export function buildRankCheckTaskPostBody(
-  input: RankLocation & { tasks: { keyword: string; keywordId: string; device: Device }[]; depth: number; targetDomain: string },
+  input: RankLocation & { tasks: { keyword: string; keywordId: string; device: Device }[]; depth: number },
 ): Record<string, unknown>[] {
   if (input.tasks.length === 0 || input.tasks.length > MAX_TASKS_PER_POST) {
     throw new Error(`task_post accepts 1-${MAX_TASKS_PER_POST} tasks, got ${input.tasks.length}`);
   }
   return input.tasks.map((t) => ({
-    ...buildRankCheckTask({ ...input, keyword: t.keyword, device: t.device }),
+    ...buildRankCheckTaskFields({ ...input, keyword: t.keyword, device: t.device }),
     tag: rankTaskTag(t.keywordId, t.device),
   }));
 }

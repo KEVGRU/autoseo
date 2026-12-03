@@ -51,7 +51,7 @@ import { resolveKeywordDataLanguage } from "./lib/locations";
 import { checkPairsViaAi, rankChecksAvailable, rankChecksUseAi } from "./rank-ai";
 import { getDfsCredentials } from "@/server/dataforseo/credentials";
 
-/** One job invocation works for at most this long, then re-enqueues itself (keeps jobs well below the worker timeout). */
+/** Stop starting new batches after this much time and re-enqueue any remaining work. */
 const SLICE_MS = 4 * 60_000;
 
 type KeywordEntry = { id: string; keyword: string };
@@ -130,11 +130,17 @@ async function checkPairsLive(ctx: SeoContext, run: RankRun, config: RankConfig,
           languageCode: config.languageCode,
           locationName: config.locationName,
           device: p.device,
-          targetDomain: config.domain,
           depth: config.serpDepth,
         }),
-        // Billed → no 5xx retries; "No Search Results" (40501) is a valid empty SERP.
-        { feature: "rank_tracking", treatNoResultsAsEmpty: true, retry5xx: false, estimatedCostUsd: costPerSerpAtDepth(config.serpDepth, "live") },
+        {
+          feature: "rank_tracking",
+          // "No Search Results" (40501) is a valid empty SERP.
+          treatNoResultsAsEmpty: true,
+          retry5xx: false, // Each attempt is billed.
+          // Allow transport time beyond the 260-second Live turnaround with resolve_goto_urls.
+          timeoutMs: 280_000,
+          estimatedCostUsd: costPerSerpAtDepth(config.serpDepth, "live"),
+        },
       );
       await addRunCost(run.id, task.cost);
       return { ...buildRankCheckResult({ keywordId: p.keywordId, keyword: p.keyword, targetDomain: config.domain }, task.result[0]?.items ?? []), device: p.device };
@@ -246,7 +252,6 @@ async function phasePost(ctx: SeoContext, run: RankRun, config: RankConfig) {
           languageCode: config.languageCode,
           locationName: config.locationName,
           depth: config.serpDepth,
-          targetDomain: config.domain,
         }),
         "rank_tracking",
         costUsd,
