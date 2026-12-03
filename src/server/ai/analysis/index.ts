@@ -24,6 +24,7 @@ import { BudgetExceededError } from "@/server/usage";
 import { type BrandDef, type BrandHit, matchBrands, normalizeName, ownBrandTerms, resolveBrand, trackedPositions } from "./brand-match";
 import { classifySource, normalizeUrl, sourceOwnership, urlDomain } from "./sources";
 import { runAnswerAnalysis, type AnswerAnalysis } from "./llm-pass";
+import { lockCompetitorHistory } from "./tracked-positions";
 import { enrichAnalyzedAnswer } from "@/server/ai/insights/answer-extras";
 
 /** Shape of `ai_answers.raw` written by the tracking pipeline. */
@@ -84,28 +85,25 @@ export type AnalysisSummary = {
   error: string | null;
 };
 
-type Loaded = NonNullable<Awaited<ReturnType<typeof load>>>;
-
 async function load(answerId: string) {
   const [answer] = await db.select().from(aiAnswers).where(eq(aiAnswers.id, answerId)).limit(1);
   if (!answer) return null;
   const [project] = await db.select().from(projects).where(eq(projects.id, answer.projectId)).limit(1);
   const [prompt] = await db.select().from(prompts).where(eq(prompts.id, answer.promptId)).limit(1);
   if (!project || !prompt) return null;
-  const comps = await db.select().from(competitors).where(eq(competitors.projectId, project.id));
-  return { answer, project, prompt, comps };
+  return { answer, project, prompt };
 }
 
-function brandDefs(l: Loaded): BrandDef[] {
+function brandDefs(project: typeof projects.$inferSelect, comps: (typeof competitors.$inferSelect)[]): BrandDef[] {
   const own: BrandDef = {
     key: "own",
-    name: l.project.name,
-    terms: ownBrandTerms({ name: l.project.name, domain: l.project.domain, brand: l.project.brand }),
-    domains: [l.project.domain, ...(l.project.brand?.domains ?? [])].filter(Boolean),
+    name: project.name,
+    terms: ownBrandTerms({ name: project.name, domain: project.domain, brand: project.brand }),
+    domains: [project.domain, ...(project.brand?.domains ?? [])].filter(Boolean),
     isOwn: true,
     competitorId: null,
   };
-  const comps: BrandDef[] = l.comps.map((c) => ({
+  const competitorDefs: BrandDef[] = comps.map((c) => ({
     key: c.id,
     name: c.name,
     terms: [c.name, ...(c.aliases ?? []), ...(c.domain ? [c.domain] : [])],
@@ -113,7 +111,7 @@ function brandDefs(l: Loaded): BrandDef[] {
     isOwn: false,
     competitorId: c.id,
   }));
-  return [own, ...comps];
+  return [own, ...competitorDefs];
 }
 
 function brandRef(name: string, defs: BrandDef[]) {
@@ -153,6 +151,7 @@ export async function analyzeAnswer(answerId: string, opts: { llm?: boolean } = 
 
   if (answer.status !== "ok") {
     await db.transaction(async (tx) => {
+      await lockCompetitorHistory(tx, project.id);
       await clearAnalysis(tx, answerId);
       await tx
         .update(aiAnswers)
@@ -163,9 +162,6 @@ export async function analyzeAnswer(answerId: string, opts: { llm?: boolean } = 
   }
 
   const raw = parseStoredRaw(answer.raw);
-  const defs = brandDefs(l);
-  const ownDomains = defs[0]!.domains;
-  const compDomains = l.comps.filter((c) => c.domain).map((c) => ({ id: c.id, domains: [c.domain!] }));
 
   // ── Citations → normalized sources ──
   const seen = new Set<string>();
@@ -183,6 +179,7 @@ export async function analyzeAnswer(answerId: string, opts: { llm?: boolean } = 
   let llmStatus: "done" | "failed" | "skipped" = "skipped";
   let llmError: string | null = null;
   if (opts.llm !== false && answer.text.trim()) {
+    const comps = await db.select().from(competitors).where(eq(competitors.projectId, project.id));
     try {
       const res = await runAnswerAnalysis({
         projectId: project.id,
@@ -193,7 +190,7 @@ export async function analyzeAnswer(answerId: string, opts: { llm?: boolean } = 
         language: answer.language,
         text: answer.text,
         own: { name: project.name, aliases: project.brand?.aliases ?? [] },
-        competitors: l.comps.map((c) => ({ name: c.name, aliases: c.aliases ?? [] })),
+        competitors: comps.map((c) => ({ name: c.name, aliases: c.aliases ?? [] })),
       });
       analysis = res.data;
       summary.llm = { provider: res.provider, model: res.model };
@@ -213,32 +210,6 @@ export async function analyzeAnswer(answerId: string, opts: { llm?: boolean } = 
   } else {
     llmError = "LLM pass disabled.";
   }
-
-  // ── Brands: tracked + untracked (discovered by the LLM, located in the text) ──
-  const untracked: BrandDef[] = [];
-  const untrackedMeta = new Map<string, { sentiment: number; recommended: boolean }>();
-  for (const b of analysis?.otherBrands ?? []) {
-    if (resolveBrand(b.name, defs)) continue;
-    const key = `x:${normalizeName(b.name)}`;
-    if (untracked.some((u) => u.key === key)) continue;
-    const domain = b.domain ? (urlDomain(b.domain.includes("://") ? b.domain : `https://${b.domain}`) || null) : null;
-    untracked.push({ key, name: b.name.trim(), terms: [b.name], domains: domain ? [domain] : [], isOwn: false, competitorId: null });
-    untrackedMeta.set(key, { sentiment: b.sentiment, recommended: b.recommended });
-  }
-  const allDefs = [...defs, ...untracked];
-  const hits: BrandHit[] = matchBrands(answer.text, allDefs, citedDomains);
-  const trackedPos = trackedPositions(hits);
-
-  const llmBrand = new Map<string, { sentiment: number; recommended: boolean }>();
-  for (const b of analysis?.brands ?? []) {
-    const def = resolveBrand(b.name, defs);
-    if (def) llmBrand.set(def.key, { sentiment: b.sentiment, recommended: b.recommended });
-  }
-  const bestForKeys = new Set((analysis?.bestFor ?? []).map((p) => resolveBrand(p.brand, allDefs)?.key).filter(Boolean) as string[]);
-
-  const ownHit = hits.find((h) => h.isOwn) ?? null;
-  const ownCited = citedDomains.some((d) => sourceOwnership(d, ownDomains, []).ownership === "own");
-  const ownSentiment = ownHit ? (llmBrand.get("own")?.sentiment ?? null) : null;
 
   // ── Products: shopping cards + LLM-named products ──
   type ProductIn = {
@@ -274,6 +245,39 @@ export async function analyzeAnswer(answerId: string, opts: { llm?: boolean } = 
 
   const seenAt = answer.createdAt;
   await db.transaction(async (tx) => {
+    // Competitors can change while the LLM is running. Resolve every link from the list under the lock.
+    await lockCompetitorHistory(tx, project.id);
+    const comps = await tx.select().from(competitors).where(eq(competitors.projectId, project.id));
+    const defs = brandDefs(project, comps);
+    const ownDomains = defs[0]!.domains;
+    const compDomains = comps.filter((c) => c.domain).map((c) => ({ id: c.id, domains: [c.domain!] }));
+
+    // Brands discovered by the LLM can now resolve to a newly added competitor.
+    const untracked: BrandDef[] = [];
+    const llmBrand = new Map<string, { sentiment: number; recommended: boolean }>();
+    for (const b of analysis?.brands ?? []) {
+      const def = resolveBrand(b.name, defs);
+      if (def) llmBrand.set(def.key, { sentiment: b.sentiment, recommended: b.recommended });
+    }
+    for (const b of analysis?.otherBrands ?? []) {
+      const def = resolveBrand(b.name, defs);
+      if (def?.isOwn) continue;
+      const key = def?.key ?? `x:${normalizeName(b.name)}`;
+      if (llmBrand.has(key)) continue;
+      llmBrand.set(key, { sentiment: b.sentiment, recommended: b.recommended });
+      if (def) continue;
+      const domain = b.domain ? (urlDomain(b.domain.includes("://") ? b.domain : `https://${b.domain}`) || null) : null;
+      untracked.push({ key, name: b.name.trim(), terms: [b.name], domains: domain ? [domain] : [], isOwn: false, competitorId: null });
+    }
+    const allDefs = [...defs, ...untracked];
+    const hits: BrandHit[] = matchBrands(answer.text, allDefs, citedDomains);
+    const trackedPos = trackedPositions(hits);
+    const bestForKeys = new Set((analysis?.bestFor ?? []).map((p) => resolveBrand(p.brand, allDefs)?.key).filter(Boolean) as string[]);
+
+    const ownHit = hits.find((h) => h.isOwn) ?? null;
+    const ownCited = citedDomains.some((d) => sourceOwnership(d, ownDomains, []).ownership === "own");
+    const ownSentiment = ownHit ? (llmBrand.get("own")?.sentiment ?? null) : null;
+
     await clearAnalysis(tx, answerId);
     const base = { answerId, projectId: project.id, promptId: prompt.id, engine: answer.engine, answerDate: answer.answerDate };
 
@@ -281,7 +285,7 @@ export async function analyzeAnswer(answerId: string, opts: { llm?: boolean } = 
     if (hits.length) {
       await tx.insert(aiMentions).values(
         hits.map((h) => {
-          const meta = h.competitorId || h.isOwn ? llmBrand.get(h.key) : untrackedMeta.get(h.key);
+          const meta = llmBrand.get(h.key);
           return {
             ...base,
             competitorId: h.competitorId,

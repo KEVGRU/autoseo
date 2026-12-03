@@ -1,6 +1,8 @@
 import "server-only";
 import { z } from "zod";
 import { ENGINES } from "@/lib/engines";
+import { CompetitorAdminError, competitorSchema, createCompetitor, removeCompetitor } from "@/server/ai/insights/competitor-admin";
+import { logAudit } from "@/server/audit";
 import {
   aiFilterShape,
   buildAiScope,
@@ -27,8 +29,9 @@ import { mdTable, pct, projectIdInput, signed, toolProject } from "../helpers";
 const filters = { projectId: projectIdInput, ...aiFilterShape };
 const RO = { readOnlyHint: true, openWorldHint: false } as const;
 const periodLine = (p: { from: string; to: string; days: number }) => `Period ${p.from} → ${p.to} (${p.days} days)`;
+const competitorBatchFailure = "An unexpected error stopped the batch here. Remaining items were skipped.";
 
-/** finseo MCP tools — AI visibility (GEO) data. All read-only. */
+/** AI visibility (GEO) data and management tools. */
 export const aiVisibilityTools = [
   defineTool({
     name: "get_visibility_metrics",
@@ -272,6 +275,106 @@ export const aiVisibilityTools = [
           ["#1 share %", (x) => x.metrics.firstShare],
         ])}`,
         data: { projectId: s.project.id, ...r },
+      };
+    },
+  }),
+
+  defineTool({
+    name: "add_ai_competitors",
+    title: "Add AI visibility competitors",
+    description:
+      `Adds up to 20 manual competitors to a project's AI Competitors list and links historical mentions. The tracked flag controls membership in "My List" and defaults to true. Linking historical mentions can change tracked share of voice even when tracked is false. Duplicate names and invalid domains are reported per competitor.`,
+    input: z.object({
+      projectId: projectIdInput,
+      competitors: z.array(competitorSchema.extend({ tracked: competitorSchema.shape.tracked.default(true) })).min(1).max(20),
+    }),
+    scope: "write",
+    permission: "prompts.manage",
+    annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
+    async handler(args, ctx) {
+      const p = await toolProject(ctx, args.projectId);
+      const created: { id: string; name: string }[] = [];
+      const errors: { name: string; message: string; index?: number }[] = [];
+      for (const [index, competitor] of args.competitors.entries()) {
+        try {
+          const { id, name } = await createCompetitor(p.id, { ...competitor, source: "manual" });
+          created.push({ id, name });
+          await logAudit("competitor.created", {
+            actor: ctx.principal.user,
+            targetType: "competitor",
+            targetId: id,
+            projectId: p.id,
+            workspaceId: p.workspaceId,
+            meta: { name, via: "mcp" },
+          });
+        } catch (err) {
+          if (!(err instanceof CompetitorAdminError)) {
+            errors.push({ name: competitor.name, index, message: competitorBatchFailure });
+            break;
+          }
+          errors.push({ name: competitor.name, message: err.message });
+        }
+      }
+      return {
+        text: [
+          `Added ${created.length} AI visibility competitor(s).`,
+          ...errors.map((e) => `- ${e.index === undefined ? e.name : `Item ${e.index + 1} (${e.name})`} — ${e.message}`),
+        ].join("\n"),
+        data: { projectId: p.id, created, errors },
+        isError: errors.length > 0,
+      };
+    },
+  }),
+
+  defineTool({
+    name: "remove_ai_competitors",
+    title: "Remove AI visibility competitors",
+    description:
+      'Removes competitors from AI visibility, including "My List" and tracked share of voice. Select them by competitor ID or exact, case-sensitive name, or supply both lists. Use update_project_context with remove_competitors to remove project-context knowledge competitors.',
+    input: z
+      .object({
+        projectId: projectIdInput,
+        competitorIds: z.array(z.string().trim().min(1).max(64).regex(/^[a-z0-9_-]+$/i)).max(20).optional()
+          .describe("Competitor IDs, e.g. from get_competitor_ranking."),
+        names: z.array(z.string().regex(/\S/, "Name is required")).max(20).optional().describe("Exact, case-sensitive competitor names."),
+      })
+      .refine((args) => args.competitorIds?.length || args.names?.length, "Provide at least one competitor ID or name."),
+    scope: "write",
+    permission: "prompts.manage",
+    annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: false },
+    async handler(args, ctx) {
+      const p = await toolProject(ctx, args.projectId);
+      const targets = [
+        ...Array.from(new Set(args.competitorIds), (id) => ({ id })),
+        ...Array.from(new Set(args.names), (name) => ({ name })),
+      ];
+      const removed: { id: string; name: string }[] = [];
+      const errors: { id?: string; name?: string; message: string }[] = [];
+      for (const target of targets) {
+        if ("name" in target && removed.some((row) => row.name === target.name)) continue;
+        try {
+          const { id, name } = await removeCompetitor(p.id, "id" in target ? target.id : target);
+          removed.push({ id, name });
+          await logAudit("competitor.removed", {
+            actor: ctx.principal.user,
+            targetType: "competitor",
+            targetId: id,
+            projectId: p.id,
+            workspaceId: p.workspaceId,
+            meta: { name, via: "mcp" },
+          });
+        } catch (err) {
+          if (!(err instanceof CompetitorAdminError)) {
+            errors.push({ ...target, message: competitorBatchFailure });
+            break;
+          }
+          errors.push({ ...target, message: err.message });
+        }
+      }
+      return {
+        text: [`Removed ${removed.length} AI visibility competitor(s).`, ...errors.map((e) => `- ${e.name ?? e.id} — ${e.message}`)].join("\n"),
+        data: { projectId: p.id, removed, errors },
+        isError: errors.length > 0,
       };
     },
   }),

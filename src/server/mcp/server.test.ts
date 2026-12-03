@@ -53,14 +53,26 @@ describe("MCP protocol", () => {
     ]);
     expect(res.body).toEqual([{ jsonrpc: "2.0", id: 5, result: {} }]);
   });
-  it("hides write tools from read-only credentials and refuses them as tool errors", async () => {
+  it.each(["add_prompts", "add_ai_competitors", "remove_ai_competitors"])("hides %s from read-only credentials and refuses calls", async (name) => {
     const readOnly = toolDescriptors(new Set(["read"])).map((t) => t.name);
     expect(readOnly).toContain("get_visibility_metrics");
-    expect(readOnly).not.toContain("add_prompts");
-    const res = await rpc({ jsonrpc: "2.0", id: 6, method: "tools/call", params: { name: "add_prompts", arguments: { prompts: ["x"] } } });
+    expect(readOnly).not.toContain(name);
+    const res = await rpc({ jsonrpc: "2.0", id: 6, method: "tools/call", params: { name, arguments: {} } });
     const r = (res.body as { result: { isError: boolean; content: { text: string }[] } }).result;
     expect(r.isError).toBe(true);
     expect(r.content[0]!.text).toMatch(/write/);
+  });
+  it.each([
+    { name: "add_ai_competitors", destructiveHint: false },
+    { name: "remove_ai_competitors", destructiveHint: true },
+  ])("registers $name as a project write tool without spend", ({ name, destructiveHint }) => {
+    expect(MCP_TOOLS.find((t) => t.name === name)).toMatchObject({ scope: "write", permission: "prompts.manage" });
+    expect(SPEND_TOOL_NAMES).not.toContain(name);
+    expect(toolDescriptors(new Set(["write"])).find((t) => t.name === name)?.annotations).toMatchObject({
+      readOnlyHint: false,
+      destructiveHint,
+      openWorldHint: false,
+    });
   });
   it("publishes object input schemas for every tool", () => {
     for (const t of toolDescriptors(new Set(["read", "write", "spend", "export"]))) {

@@ -4,6 +4,11 @@ import { db } from "@/server/db/client";
 
 type Executor = { execute: (query: SQL) => Promise<unknown> };
 
+/** Serializes analysis writes with competitor history changes in the same project. */
+export async function lockCompetitorHistory(tx: Executor, projectId: string): Promise<void> {
+  await tx.execute(sql`select pg_advisory_xact_lock(hashtext(${`competitor-history:${projectId}`}))`);
+}
+
 /**
  * SQL that (re)computes the tracked-set positions of a project: `ai_mentions.tracked_position`
  * (ordinal among own brand + competitor list, by first mention) and
