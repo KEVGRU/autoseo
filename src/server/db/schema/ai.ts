@@ -1,4 +1,5 @@
 // Schema for the "ai" (AI visibility / GEO) module. See docs/ARCHITECTURE.md.
+import { sql } from "drizzle-orm";
 import {
   pgTable,
   text,
@@ -37,7 +38,10 @@ export const competitors = pgTable(
       .default("manual"),
     createdAt: createdAt(),
   },
-  (t) => [index("competitors_project_idx").on(t.projectId), uniqueIndex("competitors_project_name_uq").on(t.projectId, t.name)],
+  (t) => [
+    index("competitors_project_idx").on(t.projectId),
+    uniqueIndex("competitors_project_lower_name_uq").on(t.projectId, sql`lower(${t.name})`),
+  ],
 );
 
 /* ───────────────────────────────── Prompts ───────────────────────────────── */

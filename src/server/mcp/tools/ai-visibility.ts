@@ -28,6 +28,7 @@ import { mdTable, pct, projectIdInput, signed, toolProject } from "../helpers";
 const filters = { projectId: projectIdInput, ...aiFilterShape };
 const RO = { readOnlyHint: true, openWorldHint: false } as const;
 const periodLine = (p: { from: string; to: string; days: number }) => `Period ${p.from} → ${p.to} (${p.days} days)`;
+const competitorBatchFailure = "An unexpected error stopped the batch here. Remaining items were skipped.";
 
 /** AI visibility (GEO) data and management tools. */
 export const aiVisibilityTools = [
@@ -281,7 +282,7 @@ export const aiVisibilityTools = [
     name: "add_ai_competitors",
     title: "Add AI visibility competitors",
     description:
-      `Adds up to 20 manual competitors to a project's AI Competitors list and links historical mentions. tracked defaults to true, which puts the competitor on "My List" and includes it in tracked share of voice. Duplicate names and invalid domains are reported per competitor.`,
+      `Adds up to 20 manual competitors to a project's AI Competitors list and links historical mentions. The tracked flag controls membership in "My List" and defaults to true. Linking historical mentions can change tracked share of voice even when tracked is false. Duplicate names and invalid domains are reported per competitor.`,
     input: z.object({
       projectId: projectIdInput,
       competitors: z.array(competitorSchema.extend({ tracked: competitorSchema.shape.tracked.default(true) })).min(1).max(20),
@@ -292,18 +293,24 @@ export const aiVisibilityTools = [
     async handler(args, ctx) {
       const p = await toolProject(ctx, args.projectId);
       const created: { id: string; name: string }[] = [];
-      const errors: { name: string; message: string }[] = [];
-      for (const competitor of args.competitors) {
+      const errors: { name: string; message: string; index?: number }[] = [];
+      for (const [index, competitor] of args.competitors.entries()) {
         try {
           const { id, name } = await createCompetitor(p.id, { ...competitor, source: "manual" });
           created.push({ id, name });
         } catch (err) {
-          if (!(err instanceof CompetitorAdminError)) throw err;
+          if (!(err instanceof CompetitorAdminError)) {
+            errors.push({ name: competitor.name, index, message: competitorBatchFailure });
+            break;
+          }
           errors.push({ name: competitor.name, message: err.message });
         }
       }
       return {
-        text: [`Added ${created.length} AI visibility competitor(s).`, ...errors.map((e) => `- ${e.name} — ${e.message}`)].join("\n"),
+        text: [
+          `Added ${created.length} AI visibility competitor(s).`,
+          ...errors.map((e) => `- ${e.index === undefined ? e.name : `Item ${e.index + 1} (${e.name})`} — ${e.message}`),
+        ].join("\n"),
         data: { projectId: p.id, created, errors },
         isError: errors.length > 0,
       };
@@ -340,7 +347,10 @@ export const aiVisibilityTools = [
           const { id, name } = await removeCompetitor(p.id, "id" in target ? target.id : target);
           removed.push({ id, name });
         } catch (err) {
-          if (!(err instanceof CompetitorAdminError)) throw err;
+          if (!(err instanceof CompetitorAdminError)) {
+            errors.push({ ...target, message: competitorBatchFailure });
+            break;
+          }
           errors.push({ ...target, message: err.message });
         }
       }

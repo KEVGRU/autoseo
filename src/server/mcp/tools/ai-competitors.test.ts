@@ -85,7 +85,7 @@ describe("AI competitor write tools", () => {
     expect(removeCompetitor).not.toHaveBeenCalled();
   });
 
-  it("creates manual competitors, tracks them by default, and preserves an explicit false", async () => {
+  it("creates manual competitors on My List by default and preserves an explicit false", async () => {
     vi.mocked(createCompetitor).mockResolvedValueOnce(acme).mockResolvedValueOnce(beta);
     const res = await call("add_ai_competitors", {
       competitors: [{ name: " Acme ", domain: " acme.com ", aliases: [" Acme Inc "] }, { name: "Beta", tracked: false }],
@@ -115,6 +115,21 @@ describe("AI competitor write tools", () => {
     });
   });
 
+  it("returns confirmed additions and stops on an unexpected error", async () => {
+    vi.mocked(createCompetitor).mockResolvedValueOnce(acme).mockRejectedValueOnce(new Error("internal DB detail"));
+    const res = await call("add_ai_competitors", { competitors: [{ name: "Acme" }, { name: "Beta" }, { name: "Gamma" }] });
+    expect(createCompetitor).toHaveBeenCalledTimes(2);
+    expect(res.isError).toBe(true);
+    expect(res.content[0]!.text).toContain("Added 1 AI visibility competitor(s).");
+    expect(res.content[0]!.text).toContain("Item 2 (Beta)");
+    expect(res.structuredContent).toEqual({
+      projectId,
+      created: [acme],
+      errors: [{ name: "Beta", index: 1, message: "An unexpected error stopped the batch here. Remaining items were skipped." }],
+    });
+    expect(JSON.stringify(res)).not.toContain("internal DB detail");
+  });
+
   it("removes by both ID and exact name, deduplicating matches and reporting missing competitors", async () => {
     vi.mocked(removeCompetitor).mockResolvedValueOnce(acme).mockResolvedValueOnce(beta)
       .mockRejectedValueOnce(new CompetitorAdminError("Competitor not found."));
@@ -122,5 +137,19 @@ describe("AI competitor write tools", () => {
     expect(vi.mocked(removeCompetitor).mock.calls).toEqual([[projectId, acme.id], [projectId, { name: "Beta" }], [projectId, { name: "beta" }]]);
     expect(res.isError).toBe(true);
     expect(res.structuredContent).toEqual({ projectId, removed: [acme, beta], errors: [{ name: "beta", message: "Competitor not found." }] });
+  });
+
+  it("returns confirmed removals and stops on an unexpected error", async () => {
+    vi.mocked(removeCompetitor).mockResolvedValueOnce(acme).mockRejectedValueOnce(new Error("internal DB detail"));
+    const res = await call("remove_ai_competitors", { competitorIds: [acme.id, beta.id], names: ["Gamma"] });
+    expect(removeCompetitor).toHaveBeenCalledTimes(2);
+    expect(res.isError).toBe(true);
+    expect(res.content[0]!.text).toContain("Removed 1 AI visibility competitor(s).");
+    expect(res.structuredContent).toEqual({
+      projectId,
+      removed: [acme],
+      errors: [{ id: beta.id, message: "An unexpected error stopped the batch here. Remaining items were skipped." }],
+    });
+    expect(JSON.stringify(res)).not.toContain("internal DB detail");
   });
 });

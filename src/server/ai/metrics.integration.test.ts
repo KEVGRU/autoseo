@@ -1,11 +1,11 @@
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { eq, sql } from "drizzle-orm";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import { and, eq, sql } from "drizzle-orm";
 import { db } from "@/server/db/client";
 import { aiAnswers, aiMentions, competitors, projects, prompts, workspaces } from "@/server/db/schema";
 import { newId } from "@/server/db/schema/_helpers";
 import { analyzeAnswer } from "@/server/ai/analysis";
-import { recomputeTrackedPositions } from "@/server/ai/analysis/tracked-positions";
-import { createCompetitor, removeCompetitor } from "@/server/ai/insights/competitor-admin";
+import * as trackedPositions from "@/server/ai/analysis/tracked-positions";
+import { CompetitorAdminError, createCompetitor, removeCompetitor } from "@/server/ai/insights/competitor-admin";
 import { addTrackedPrompts, projectDefaultMarkets, updatePromptMarkets } from "@/server/ai/tracking/prompts";
 import { countSimulatedAnswers, getCountryRows, getModelVersionRows, getSurfaceOverlap, getTrackerKpis } from "@/server/ai/metrics";
 import { getFilterOptions } from "@/server/ai/insights/brands";
@@ -77,7 +77,7 @@ describe("tracker metrics (integration, dev DB)", () => {
     // Shift the deterministic positions behind the untracked brand (all-brands ranking).
     await db.execute(sql`update ai_mentions set position = position + 1 where answer_id = ${a5} and brand_name <> 'EcoFlow'`);
     await db.update(aiAnswers).set({ brandPosition: 3 }).where(eq(aiAnswers.id, a5));
-    await recomputeTrackedPositions(projectId);
+    await trackedPositions.recomputeTrackedPositions(projectId);
   }, 60_000);
 
   afterAll(async () => {
@@ -102,10 +102,10 @@ describe("tracker metrics (integration, dev DB)", () => {
     expect(all.shareOfVoice).toBe(33.3);
     expect(tracked.firstShare).toBe(0);
     expect(tracked.top3Share).toBe(100);
-    // Adding the brand as a competitor re-links its history and re-ranks the tracked set.
+    // Linking the brand's history affects the tracked set even when the competitor stays off My List.
     await expect(createCompetitor(projectId, { name: "EcoFlow", domain: "invalid" })).rejects.toThrow("Please enter a valid domain");
-    const added = await createCompetitor(projectId, { name: "EcoFlow" });
-    expect(added.tracked).toBe(true);
+    const added = await createCompetitor(projectId, { name: "EcoFlow", tracked: false });
+    expect(added.tracked).toBe(false);
     await expect(createCompetitor(projectId, { name: "ecoflow" })).rejects.toThrow('"ecoflow" is already a competitor.');
     const after = (await getTrackerKpis({ ...f, brandScope: "tracked" }, period)).current;
     expect(after.position).toBe(3);
@@ -117,6 +117,42 @@ describe("tracker metrics (integration, dev DB)", () => {
     const restored = (await getTrackerKpis({ ...f, brandScope: "tracked" }, period)).current;
     expect(restored.position).toBe(2);
     expect(restored.shareOfVoice).toBe(50);
+  });
+
+  it("rolls back competitor additions and removals when history processing fails", async () => {
+    const mention = () => db.select({ competitorId: aiMentions.competitorId, position: aiMentions.trackedPosition })
+      .from(aiMentions).where(and(eq(aiMentions.projectId, projectId), eq(aiMentions.brandName, "EcoFlow")));
+    const recompute = vi.spyOn(trackedPositions, "recomputeTrackedPositions");
+    const failure = new Error("Could not recompute positions");
+    try {
+      recompute.mockRejectedValueOnce(failure);
+      await expect(createCompetitor(projectId, { name: "EcoFlow" })).rejects.toBe(failure);
+      expect(await mention()).toEqual([{ competitorId: null, position: null }]);
+
+      const added = await createCompetitor(projectId, { name: "EcoFlow" });
+      recompute.mockRejectedValueOnce(failure);
+      await expect(removeCompetitor(projectId, added.id)).rejects.toBe(failure);
+      expect(await mention()).toEqual([{ competitorId: added.id, position: 1 }]);
+      await expect(removeCompetitor(projectId, added.id)).resolves.toMatchObject({ id: added.id });
+    } finally {
+      recompute.mockRestore();
+    }
+  });
+
+  it("enforces case-insensitive competitor names during overlapping adds", async () => {
+    const names = ["Acme", "acme"];
+    const results = await Promise.allSettled(names.map((name) => createCompetitor(projectId, { name })));
+    const [added] = results.filter((result) => result.status === "fulfilled");
+    const [duplicate] = results.filter((result) => result.status === "rejected");
+    expect(results.map((result) => result.status).sort()).toEqual(["fulfilled", "rejected"]);
+    const rejectedName = names[results.indexOf(duplicate)];
+    expect(duplicate.reason).toBeInstanceOf(CompetitorAdminError);
+    expect(duplicate.reason.message).toBe(`"${rejectedName}" is already a competitor.`);
+
+    await expect(db.insert(competitors).values({ projectId, name: "ACME" })).rejects.toMatchObject({
+      cause: { code: "23505", constraint_name: "competitors_project_lower_name_uq" },
+    });
+    await removeCompetitor(projectId, added.value.id);
   });
 
   it("measures AI Overview presence and AI Overview vs AI Mode overlap", async () => {
