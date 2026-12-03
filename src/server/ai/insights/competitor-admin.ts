@@ -7,7 +7,7 @@ import { competitors, projects } from "@/server/db/schema";
 import { normalizeDomain, isValidDomain } from "@/server/projects";
 import { brandNames } from "./brands";
 import { dismissedBrands } from "./competitors";
-import { recomputeTrackedPositions } from "@/server/ai/analysis/tracked-positions";
+import { lockCompetitorHistory, recomputeTrackedPositions } from "@/server/ai/analysis/tracked-positions";
 
 export const competitorSchema = z.object({
   name: z.string().trim().min(1, "Name is required").max(80),
@@ -39,11 +39,6 @@ function cleanAliases(list: string[] | undefined, name: string): string[] {
 }
 
 type HistoryExecutor = Pick<typeof db, "execute">;
-
-async function lockCompetitorHistory(tx: HistoryExecutor, projectId: string) {
-  // Position recomputation reads all linked mentions in the project.
-  await tx.execute(sql`select pg_advisory_xact_lock(hashtext(${`competitor-history:${projectId}`}))`);
-}
 
 function throwCompetitorWriteError(error: unknown, name: string): never {
   const cause = error instanceof DrizzleQueryError ? error.cause : error;

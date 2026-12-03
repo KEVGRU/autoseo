@@ -2,6 +2,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { CompetitorAdminError, createCompetitor, removeCompetitor } from "@/server/ai/insights/competitor-admin";
 import { getApiProject, type ApiProject } from "@/server/api/auth";
 import { ApiError } from "@/server/api/errors";
+import { logAudit } from "@/server/audit";
 import { handleMcpBody, type JsonRpcResponse } from "../server";
 import type { McpToolContext } from "../types";
 
@@ -15,6 +16,8 @@ vi.mock("@/server/api/auth", async (importOriginal) => ({
   ...await importOriginal<typeof import("@/server/api/auth")>(),
   getApiProject: vi.fn(),
 }));
+
+vi.mock("@/server/audit", () => ({ logAudit: vi.fn() }));
 
 const projectId = "prj_test";
 const acme = { id: "cmp_acme", name: "Acme" } as Awaited<ReturnType<typeof createCompetitor>>;
@@ -39,6 +42,17 @@ const ctx: McpToolContext = {
   },
 };
 
+function competitorAudit(row: { id: string; name: string }) {
+  return {
+    actor: ctx.principal.user,
+    targetType: "competitor",
+    targetId: row.id,
+    projectId,
+    workspaceId: ctx.principal.workspace.id,
+    meta: { name: row.name, via: "mcp" },
+  };
+}
+
 async function call(name: string, args: Record<string, unknown>) {
   const message = { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: { projectId, ...args } } };
   const { body } = await handleMcpBody(JSON.stringify(message), ctx, "AutoSEO");
@@ -52,7 +66,8 @@ async function call(name: string, args: Record<string, unknown>) {
 describe("AI competitor write tools", () => {
   beforeEach(() => {
     vi.resetAllMocks();
-    vi.mocked(getApiProject).mockResolvedValue({ id: projectId } as ApiProject);
+    vi.mocked(getApiProject).mockResolvedValue({ id: projectId, workspaceId: ctx.principal.workspace.id } as ApiProject);
+    vi.mocked(logAudit).mockResolvedValue(undefined);
   });
 
   it.each([
@@ -65,6 +80,7 @@ describe("AI competitor write tools", () => {
     expect(res).toMatchObject({ isError: true, content: [{ text: "Error: Project permission denied." }] });
     expect(createCompetitor).not.toHaveBeenCalled();
     expect(removeCompetitor).not.toHaveBeenCalled();
+    expect(logAudit).not.toHaveBeenCalled();
   });
 
   it.each([
@@ -96,6 +112,10 @@ describe("AI competitor write tools", () => {
     expect(createCompetitor).toHaveBeenNthCalledWith(2, projectId, { name: "Beta", source: "manual", tracked: false });
     expect(res.isError).toBe(false);
     expect(res.structuredContent).toEqual({ projectId, created: [acme, beta], errors: [] });
+    expect(vi.mocked(logAudit).mock.calls).toEqual([
+      ["competitor.created", competitorAudit(acme)],
+      ["competitor.created", competitorAudit(beta)],
+    ]);
   });
 
   it("reports duplicate names and invalid domains while returning successful additions", async () => {
@@ -127,6 +147,7 @@ describe("AI competitor write tools", () => {
       created: [acme],
       errors: [{ name: "Beta", index: 1, message: "An unexpected error stopped the batch here. Remaining items were skipped." }],
     });
+    expect(vi.mocked(logAudit).mock.calls).toEqual([["competitor.created", competitorAudit(acme)]]);
     expect(JSON.stringify(res)).not.toContain("internal DB detail");
   });
 
@@ -137,6 +158,10 @@ describe("AI competitor write tools", () => {
     expect(vi.mocked(removeCompetitor).mock.calls).toEqual([[projectId, acme.id], [projectId, { name: "Beta" }], [projectId, { name: "beta" }]]);
     expect(res.isError).toBe(true);
     expect(res.structuredContent).toEqual({ projectId, removed: [acme, beta], errors: [{ name: "beta", message: "Competitor not found." }] });
+    expect(vi.mocked(logAudit).mock.calls).toEqual([
+      ["competitor.removed", competitorAudit(acme)],
+      ["competitor.removed", competitorAudit(beta)],
+    ]);
   });
 
   it("returns confirmed removals and stops on an unexpected error", async () => {
@@ -150,6 +175,7 @@ describe("AI competitor write tools", () => {
       removed: [acme],
       errors: [{ id: beta.id, message: "An unexpected error stopped the batch here. Remaining items were skipped." }],
     });
+    expect(vi.mocked(logAudit).mock.calls).toEqual([["competitor.removed", competitorAudit(acme)]]);
     expect(JSON.stringify(res)).not.toContain("internal DB detail");
   });
 });

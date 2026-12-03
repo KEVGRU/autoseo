@@ -2,6 +2,7 @@ import "server-only";
 import { z } from "zod";
 import { ENGINES } from "@/lib/engines";
 import { CompetitorAdminError, competitorSchema, createCompetitor, removeCompetitor } from "@/server/ai/insights/competitor-admin";
+import { logAudit } from "@/server/audit";
 import {
   aiFilterShape,
   buildAiScope,
@@ -298,6 +299,14 @@ export const aiVisibilityTools = [
         try {
           const { id, name } = await createCompetitor(p.id, { ...competitor, source: "manual" });
           created.push({ id, name });
+          await logAudit("competitor.created", {
+            actor: ctx.principal.user,
+            targetType: "competitor",
+            targetId: id,
+            projectId: p.id,
+            workspaceId: p.workspaceId,
+            meta: { name, via: "mcp" },
+          });
         } catch (err) {
           if (!(err instanceof CompetitorAdminError)) {
             errors.push({ name: competitor.name, index, message: competitorBatchFailure });
@@ -346,6 +355,14 @@ export const aiVisibilityTools = [
         try {
           const { id, name } = await removeCompetitor(p.id, "id" in target ? target.id : target);
           removed.push({ id, name });
+          await logAudit("competitor.removed", {
+            actor: ctx.principal.user,
+            targetType: "competitor",
+            targetId: id,
+            projectId: p.id,
+            workspaceId: p.workspaceId,
+            meta: { name, via: "mcp" },
+          });
         } catch (err) {
           if (!(err instanceof CompetitorAdminError)) {
             errors.push({ ...target, message: competitorBatchFailure });

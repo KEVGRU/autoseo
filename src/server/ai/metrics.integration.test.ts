@@ -1,9 +1,10 @@
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { and, eq, sql } from "drizzle-orm";
 import { db } from "@/server/db/client";
-import { aiAnswers, aiMentions, competitors, projects, prompts, workspaces } from "@/server/db/schema";
+import { aiAnswers, aiMentions, aiSources, competitors, projects, prompts, workspaces } from "@/server/db/schema";
 import { newId } from "@/server/db/schema/_helpers";
 import { analyzeAnswer } from "@/server/ai/analysis";
+import * as llmPass from "@/server/ai/analysis/llm-pass";
 import * as trackedPositions from "@/server/ai/analysis/tracked-positions";
 import { CompetitorAdminError, createCompetitor, removeCompetitor } from "@/server/ai/insights/competitor-admin";
 import { addTrackedPrompts, projectDefaultMarkets, updatePromptMarkets } from "@/server/ai/tracking/prompts";
@@ -219,5 +220,59 @@ describe("tracker metrics (integration, dev DB)", () => {
     expect(withoutSim.total).toBe(withSim.total - 1);
     const [project] = await db.select().from(projects).where(eq(projects.id, projectId));
     expect((await getFilterOptions(project!, insight)).simulatedAnswers).toBe(1);
+  });
+
+  it("keeps historical mention and source links when analysis resumes after a competitor add", async () => {
+    const url = "https://shop.acme.example/kit";
+    const answerId = await answer(ids.p2, "chatgpt", "IT", "gpt-5", "Northstar leads, followed by Solakon.", [url]);
+    const result: Awaited<ReturnType<typeof llmPass.runAnswerAnalysis>> = {
+      provider: "test",
+      model: "test",
+      data: {
+        brands: [],
+        statements: [],
+        bestFor: [],
+        headToHead: [],
+        products: [],
+        otherBrands: [{ name: "Northstar", domain: "acme.example", sentiment: 90, recommended: true }],
+      },
+    };
+    const mention = () => db.select({ competitorId: aiMentions.competitorId, position: aiMentions.trackedPosition, sentiment: aiMentions.sentiment })
+      .from(aiMentions).where(and(eq(aiMentions.answerId, answerId), eq(aiMentions.isOwn, false)));
+    const source = () => db.select({ competitorId: aiSources.competitorId, ownership: aiSources.ownership })
+      .from(aiSources).where(and(eq(aiSources.projectId, projectId), eq(aiSources.url, url)));
+    const llm = vi.spyOn(llmPass, "runAnswerAnalysis").mockResolvedValueOnce(result);
+    try {
+      await analyzeAnswer(answerId);
+      expect(await mention()).toEqual([{ competitorId: null, position: null, sentiment: 90 }]);
+      expect(await source()).toEqual([{ competitorId: null, ownership: "third_party" }]);
+
+      const started = Promise.withResolvers<Parameters<typeof llmPass.runAnswerAnalysis>[0]["competitors"]>();
+      const resume = Promise.withResolvers<void>();
+      llm.mockImplementationOnce(async ({ competitors }) => {
+        started.resolve(competitors);
+        await resume.promise;
+        return result;
+      });
+      const analysis = analyzeAnswer(answerId);
+      try {
+        expect(await Promise.race([started.promise, analysis])).toEqual([{ name: "Anker SOLIX", aliases: ["Anker"] }]);
+        const added = await createCompetitor(projectId, { name: "Acme", aliases: ["Northstar"], domain: "acme.example" });
+        const linkedMention = [{ competitorId: added.id, position: 1, sentiment: 90 }];
+        const linkedSource = [{ competitorId: added.id, ownership: "competitor" }];
+        expect(await mention()).toEqual(linkedMention);
+        expect(await source()).toEqual(linkedSource);
+
+        resume.resolve();
+        await expect(analysis).resolves.toMatchObject({ status: "done" });
+        expect(await mention()).toEqual(linkedMention);
+        expect(await source()).toEqual(linkedSource);
+      } finally {
+        resume.resolve();
+        await analysis;
+      }
+    } finally {
+      llm.mockRestore();
+    }
   });
 });
