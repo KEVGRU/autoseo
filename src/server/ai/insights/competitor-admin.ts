@@ -1,11 +1,22 @@
 import "server-only";
 import { and, eq, sql } from "drizzle-orm";
+import { z } from "zod";
 import { db } from "@/server/db/client";
 import { competitors, projects } from "@/server/db/schema";
 import { normalizeDomain, isValidDomain } from "@/server/projects";
 import { brandNames } from "./brands";
 import { dismissedBrands } from "./competitors";
 import { recomputeTrackedPositions } from "@/server/ai/analysis/tracked-positions";
+
+export const competitorSchema = z.object({
+  name: z.string().trim().min(1, "Name is required").max(80),
+  domain: z.string().trim().max(253).optional().nullable(),
+  aliases: z.array(z.string().trim().min(1).max(80)).max(20).optional(),
+  tracked: z.boolean().optional(),
+});
+
+/** An input error whose message can be shown to the caller. */
+export class CompetitorAdminError extends Error {}
 
 export type CompetitorInput = {
   name: string;
@@ -18,7 +29,7 @@ export type CompetitorInput = {
 function cleanDomain(input: string | null | undefined): string | null {
   if (!input?.trim()) return null;
   const d = normalizeDomain(input);
-  if (!isValidDomain(d)) throw new Error("Please enter a valid domain, e.g. example.com");
+  if (!isValidDomain(d)) throw new CompetitorAdminError("Please enter a valid domain, e.g. example.com");
   return d;
 }
 
@@ -83,13 +94,15 @@ export async function createCompetitor(projectId: string, input: CompetitorInput
     .from(competitors)
     .where(and(eq(competitors.projectId, projectId), sql`lower(${competitors.name}) = ${name.toLowerCase()}`))
     .limit(1);
-  if (existing.length) throw new Error(`"${name}" is already a competitor.`);
+  if (existing.length) throw new CompetitorAdminError(`"${name}" is already a competitor.`);
   const [row] = await db
     .insert(competitors)
     .values({ projectId, name, domain, aliases, tracked: input.tracked ?? true, source: input.source ?? "manual" })
+    .onConflictDoNothing({ target: [competitors.projectId, competitors.name] })
     .returning();
-  await relinkHistory(projectId, row!.id, brandNames({ name, aliases }), domain);
-  return row!;
+  if (!row) throw new CompetitorAdminError(`"${name}" is already a competitor.`);
+  await relinkHistory(projectId, row.id, brandNames({ name, aliases }), domain);
+  return row;
 }
 
 export async function updateCompetitor(projectId: string, competitorId: string, input: CompetitorInput) {
@@ -129,15 +142,16 @@ export async function setCompetitorTracked(projectId: string, competitorId: stri
   return row;
 }
 
-export async function removeCompetitor(projectId: string, competitorId: string) {
+export async function removeCompetitor(projectId: string, competitor: string | { name: string }) {
+  const match = typeof competitor === "string" ? eq(competitors.id, competitor) : eq(competitors.name, competitor.name);
   const [row] = await db
     .select()
     .from(competitors)
-    .where(and(eq(competitors.projectId, projectId), eq(competitors.id, competitorId)))
+    .where(and(eq(competitors.projectId, projectId), match))
     .limit(1);
-  if (!row) throw new Error("Competitor not found.");
-  await detachHistory(projectId, competitorId);
-  await db.delete(competitors).where(and(eq(competitors.projectId, projectId), eq(competitors.id, competitorId)));
+  if (!row) throw new CompetitorAdminError("Competitor not found.");
+  await detachHistory(projectId, row.id);
+  await db.delete(competitors).where(and(eq(competitors.projectId, projectId), eq(competitors.id, row.id)));
   return row;
 }
 

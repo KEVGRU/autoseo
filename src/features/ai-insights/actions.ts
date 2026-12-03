@@ -5,6 +5,7 @@ import { z } from "zod";
 import { actionProject, ActionError, runAction } from "@/server/auth/guards";
 import { logAudit } from "@/server/audit";
 import {
+  competitorSchema,
   createCompetitor,
   dismissBrandSuggestion,
   removeCompetitor,
@@ -21,13 +22,6 @@ import { CHECKLIST_STEPS } from "@/server/ai/insights/dashboard";
 import { eq } from "drizzle-orm";
 
 const idSchema = z.string().trim().min(1).max(64).regex(/^[a-z0-9_-]+$/i);
-
-const competitorSchema = z.object({
-  name: z.string().trim().min(1, "Name is required").max(80),
-  domain: z.string().trim().max(253).optional().nullable(),
-  aliases: z.array(z.string().trim().min(1).max(80)).max(20).optional(),
-  tracked: z.boolean().optional(),
-});
 
 export async function createCompetitorAction(projectId: string, input: z.input<typeof competitorSchema>) {
   return runAction(async () => {

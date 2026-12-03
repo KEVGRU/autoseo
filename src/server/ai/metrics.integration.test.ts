@@ -5,7 +5,7 @@ import { aiAnswers, aiMentions, competitors, projects, prompts, workspaces } fro
 import { newId } from "@/server/db/schema/_helpers";
 import { analyzeAnswer } from "@/server/ai/analysis";
 import { recomputeTrackedPositions } from "@/server/ai/analysis/tracked-positions";
-import { createCompetitor } from "@/server/ai/insights/competitor-admin";
+import { createCompetitor, removeCompetitor } from "@/server/ai/insights/competitor-admin";
 import { addTrackedPrompts, projectDefaultMarkets, updatePromptMarkets } from "@/server/ai/tracking/prompts";
 import { countSimulatedAnswers, getCountryRows, getModelVersionRows, getSurfaceOverlap, getTrackerKpis } from "@/server/ai/metrics";
 import { getFilterOptions } from "@/server/ai/insights/brands";
@@ -103,10 +103,20 @@ describe("tracker metrics (integration, dev DB)", () => {
     expect(tracked.firstShare).toBe(0);
     expect(tracked.top3Share).toBe(100);
     // Adding the brand as a competitor re-links its history and re-ranks the tracked set.
-    await createCompetitor(projectId, { name: "EcoFlow" });
+    await expect(createCompetitor(projectId, { name: "EcoFlow", domain: "invalid" })).rejects.toThrow("Please enter a valid domain");
+    const added = await createCompetitor(projectId, { name: "EcoFlow" });
+    expect(added.tracked).toBe(true);
+    await expect(createCompetitor(projectId, { name: "ecoflow" })).rejects.toThrow('"ecoflow" is already a competitor.');
     const after = (await getTrackerKpis({ ...f, brandScope: "tracked" }, period)).current;
     expect(after.position).toBe(3);
     expect(after.shareOfVoice).toBe(33.3);
+
+    await expect(removeCompetitor(projectId, { name: "ecoflow" })).rejects.toThrow("Competitor not found.");
+    await expect(removeCompetitor("prj_other", { name: "EcoFlow" })).rejects.toThrow("Competitor not found.");
+    await expect(removeCompetitor(projectId, { name: "EcoFlow" })).resolves.toMatchObject({ id: added.id });
+    const restored = (await getTrackerKpis({ ...f, brandScope: "tracked" }, period)).current;
+    expect(restored.position).toBe(2);
+    expect(restored.shareOfVoice).toBe(50);
   });
 
   it("measures AI Overview presence and AI Overview vs AI Mode overlap", async () => {
